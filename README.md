@@ -10,15 +10,21 @@ own system backup (Google account backup / device transfer), and only if you hav
 ## Features
 - **Your own subjects:** name, colour tag (8 colours, contrast-checked), weekly goal. Add, edit or delete at any time.
 - **Log sessions** manually (subject, minutes, date, notes), with validation, or with the **Focus timer**
-  (Pomodoro 25/50 min or stopwatch, pause/resume, ongoing notification, alert at the end).
+  (any focus length from 5 to 180 minutes or a stopwatch, pause/resume, ongoing notification, alert at the end).
   The timer state lives in Room, so it survives the app being closed or killed.
+- **Customisable timer:** set your own focus length and keep up to four presets, choose the break reminder
+  (0–30 min), and switch auto-save, vibration at zero and keep-screen-on on or off. The settings are saved,
+  and the timer reopens on the length you used last.
 - **History:** filter by subject and date range, swipe to delete with Undo, session details, edit.
   Tapping a subject opens its own page with its full history.
 - **Timer details:** a Pomodoro saves itself when it ends, even if the app is closed. Sessions are dated by the day
   they started. After *Finish & save* the session opens so you can add notes. Discard asks for confirmation.
-- **Progress:** study-time chart (1W–ALL), comparison with the previous period, streaks, daily average, goal weeks,
-  and a per-subject weekly watchlist.
-- **On-device ML, each with a "Why?" explanation in the app** (details below).
+- **Progress report:** study-time chart (1W–ALL), comparison with the previous period, streaks, daily average,
+  goal weeks, and a per-subject weekly watchlist, plus a written "What stands out" summary, time per subject
+  (100% bar with a legend), when you study (by weekday and by part of the day), and days studied in the period.
+- **On-device ML, each with a "Why?" explanation and a chart in the app** (details below): the week's forecast
+  is drawn as a line (logged so far, projection to Sunday, goal), the "needs attention" ranking as bars per
+  subject, and the suggested session length over a histogram of your own past sessions.
 
 ## Architecture
 ```
@@ -26,7 +32,7 @@ ui/            Compose screens + ViewModels (one per screen), shared components,
 data/db        Room entities, DAOs, database (schema exported to app/schemas)
 data/repo      StudyRepository (single source of truth), StudyMath (streaks, summaries)
 ml/            WeeklyForecaster, SubjectRecommender, DurationSuggester (+ config from assets/ml/*.json)
-timer/         FocusTimer (Room-backed timer, notification, Pomodoro alarm)
+timer/         FocusTimer (Room-backed timer, notification, Pomodoro alarm), TimerPrefs (timer settings)
 util/          AppLog (Logcat tags), formatting
 ```
 Dependencies are wired by hand in `MilestoneApp` (no DI framework needed at this size).
@@ -71,11 +77,19 @@ adb logcat -s Milestone.UI Milestone.DB Milestone.ML Milestone.Timer
 or filter `tag:Milestone` in Android Studio. `Milestone.ML` prints every model's inputs, weights and decision, for example
 `Recommender: Biology(p=0.14, left=1.00, need=0.86), ... -> 'Biology'`.
 
+## Demo data (debug builds only)
+`app/src/debug` adds a receiver that fills the database with ten weeks of sample sessions for screenshots and
+the demo video. It is merged into debug builds only and cannot exist in a release build.
+```
+adb shell am broadcast -a com.milestone.app.DEMO_DATA -p com.milestone.app
+adb shell am broadcast -a com.milestone.app.DEMO_DATA -p com.milestone.app --ez clear true
+```
+
 ## Build
 Android Studio (AGP 9.4, Gradle 9.6, JDK 17+), minSdk 26, target 37.
 ```
 ./gradlew assembleDebug        # app/build/outputs/apk/debug/app-debug.apk
-./gradlew testDebugUnitTest    # model + statistics unit tests
+./gradlew testDebugUnitTest    # model + statistics unit tests (21 tests)
 ```
 
 ## License

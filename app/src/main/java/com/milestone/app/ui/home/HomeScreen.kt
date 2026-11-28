@@ -57,6 +57,7 @@ import com.milestone.app.ui.components.SectionHeader
 import com.milestone.app.ui.components.SectionLabel
 import com.milestone.app.ui.components.SubjectAvatar
 import com.milestone.app.ui.components.SubjectCard
+import com.milestone.app.ui.components.ForecastChart
 import com.milestone.app.ui.components.SuggestionExplainSheet
 import com.milestone.app.ui.subjects.SubjectEditorHost
 import com.milestone.app.ui.subjects.rememberSubjectEditor
@@ -233,12 +234,13 @@ private fun TodayCard(state: HomeUiState, onExplain: (WeeklyForecaster.Forecast)
             style = LabelMedium, color = OnInverseMuted,
         )
         state.forecast?.let { f ->
-            Row(
+            Column(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Color.White.copy(alpha = 0.08f))
                     .clickable(onClickLabel = "Explain forecast") { onExplain(f) }
                     .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+              Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("FORECAST", style = LabelMedium, color = OnInverseMuted)
                     Text(
@@ -254,6 +256,16 @@ private fun TodayCard(state: HomeUiState, onExplain: (WeeklyForecaster.Forecast)
                     }
                 }
                 Text("Why?", style = LabelLarge, color = Color(0xFFFFB3B8))
+              }
+              // The same prediction as a picture: solid = logged so far, dashed = where the week is heading.
+              ForecastChart(
+                  daily = f.dailyMinutes,
+                  dayIndex = f.dayIndex,
+                  predictedTotal = f.predictedTotalMinutes,
+                  goal = f.goalMinutes,
+                  lineColor = Color.White,
+                  onDark = true,
+              )
             }
         }
     }

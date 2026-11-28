@@ -10,6 +10,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -37,7 +40,11 @@ import kotlin.math.roundToInt
  * correct across rotation, background and process death without a foreground service. While it runs, an
  * ongoing notification shows a system-drawn chronometer, and a Pomodoro end is signalled by an alarm.
  */
-class FocusTimer(private val context: Context, private val repository: StudyRepository) {
+class FocusTimer(
+    private val context: Context,
+    private val repository: StudyRepository,
+    private val prefs: TimerPrefs,
+) {
 
     val state = repository.activeTimer
 
@@ -48,6 +55,8 @@ class FocusTimer(private val context: Context, private val repository: StudyRepo
             runningSince = now, accumulatedMs = 0, startedAt = now,
         )
         repository.saveTimer(timer)
+        // The screen reopens on whatever was used last, so a student with a 90-minute habit sets it once.
+        prefs.rememberLast(targetMinutes)
         AppLog.i(AppLog.TIMER, "START mode=$mode target=${targetMinutes}min subject=$subjectId")
         onRunning(timer)
     }
@@ -186,6 +195,18 @@ class FocusTimer(private val context: Context, private val repository: StudyRepo
         const val NOTIFICATION_RUNNING = 1
         const val NOTIFICATION_DONE = 2
 
+        /** Short double buzz when a Pomodoro ends, if the student left vibration on. */
+        fun vibrate(context: Context) {
+            val vibrator = if (Build.VERSION.SDK_INT >= 31) {
+                context.getSystemService(VibratorManager::class.java)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION") context.getSystemService(Vibrator::class.java)
+            }
+            runCatching {
+                vibrator?.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 250, 150, 250), -1))
+            }.onFailure { AppLog.w(AppLog.TIMER, "vibrate failed", it) }
+        }
+
         fun ensureChannels(context: Context) {
             val nm = context.getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(NotificationChannel(CHANNEL_RUNNING, "Running timer", NotificationManager.IMPORTANCE_LOW)
@@ -205,10 +226,21 @@ class TimerDoneReceiver : BroadcastReceiver() {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
                 val t = app.repository.getTimer() ?: return@launch
+                val settings = app.timerPrefs.current
                 val subject = app.repository.getSubject(t.subjectId)?.name ?: "your subject"
-                // Save automatically: the student shouldn't have to come back for the time to count.
-                val saved = app.timer.finish()
-                if (saved != null) app.messages.show(com.milestone.app.ui.UiMessage("Pomodoro done: saved ${saved.durationMinutes}m of $subject"))
+                // Auto-save by default: the student shouldn't have to come back for the time to count.
+                // With auto-save off, the timer is only paused, so nothing is written until they confirm.
+                val saved = if (settings.autoSave) app.timer.finish() else null
+                if (!settings.autoSave) app.timer.pause()
+                val breakLine = if (settings.breakMinutes > 0) " Take a ${settings.breakMinutes}-minute break." else ""
+                if (saved != null) {
+                    app.messages.show(com.milestone.app.ui.UiMessage(
+                        "Pomodoro done: saved ${saved.durationMinutes}m of $subject.$breakLine"))
+                } else if (!settings.autoSave) {
+                    app.messages.show(com.milestone.app.ui.UiMessage(
+                        "Pomodoro finished · open the timer to save it"))
+                }
+                if (settings.vibrate) FocusTimer.vibrate(context)
                 FocusTimer.ensureChannels(context)
                 // The ongoing chronometer would otherwise keep counting below zero.
                 NotificationManagerCompat.from(context).cancel(FocusTimer.NOTIFICATION_RUNNING)
@@ -223,8 +255,11 @@ class TimerDoneReceiver : BroadcastReceiver() {
                         NotificationCompat.Builder(context, FocusTimer.CHANNEL_DONE)
                             .setSmallIcon(R.drawable.ic_check_18)
                             .setContentTitle("Focus session complete")
-                            .setContentText(if (saved != null) "Saved ${saved.durationMinutes} min of $subject. Tap to add notes."
-                                else "Session ended.")
+                            .setContentText(when {
+                                saved != null -> "Saved ${saved.durationMinutes} min of $subject.$breakLine"
+                                !settings.autoSave -> "Tap to save your ${subject} session."
+                                else -> "Session ended."
+                            })
                             .setPriority(NotificationCompat.PRIORITY_HIGH)
                             .setAutoCancel(true)
                             .setContentIntent(open)

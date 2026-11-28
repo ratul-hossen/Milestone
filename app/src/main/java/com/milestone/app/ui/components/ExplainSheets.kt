@@ -40,6 +40,7 @@ import com.milestone.app.ui.theme.SecondaryContainer
 import com.milestone.app.ui.theme.SurfaceContainerHigh
 import com.milestone.app.ui.theme.SurfaceContainerLow
 import com.milestone.app.ui.theme.TitleLarge
+import com.milestone.app.ui.theme.subjectColor
 import com.milestone.app.util.formatMinutes
 import com.milestone.app.util.shortLabel
 import java.time.LocalDate
@@ -97,6 +98,19 @@ private fun HowItWorks(text: String) {
 @Composable
 fun ForecastExplainSheet(forecast: WeeklyForecaster.Forecast, onDismiss: () -> Unit) {
     ExplainSheet("How the forecast is made", onDismiss) {
+        // The picture first: the solid line is what happened, the dashed line is what the model expects.
+        Column(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(androidx.compose.ui.graphics.Color.White).padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("THIS WEEK, MINUTE BY MINUTE", style = LabelMedium, color = OutlineText)
+            ForecastChart(forecast.dailyMinutes, forecast.dayIndex, forecast.predictedTotalMinutes, forecast.goalMinutes)
+            Text(
+                "Solid: what you have logged. Dashed: what the model expects by Sunday." +
+                    if (forecast.goalMinutes > 0) " The dotted line is your ${formatMinutes(forecast.goalMinutes)} goal." else "",
+                style = LabelSmall, color = OnSurfaceVariant,
+            )
+        }
         Text(
             "You've studied ${formatMinutes(forecast.soFarMinutes)} this week. " +
                 "Milestone expects about ${formatMinutes(forecast.predictedTotalMinutes - forecast.soFarMinutes)} more " +
@@ -138,13 +152,20 @@ fun SuggestionExplainSheet(s: SubjectRecommender.Suggestion, onDismiss: () -> Un
         }
         HorizontalDivider(color = OutlineVariant)
         Text("ALL SUBJECTS TODAY (HIGHEST NEED FIRST)", style = LabelMedium, color = OutlineText)
-        s.ranking.forEach { r ->
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(r.subject.name, style = BodyMedium, color = OnSurface, modifier = Modifier.weight(1f))
-                Text(if (r.probability >= 1.0) "studied today" else "goal left ${(r.goalLeft * 100).toInt()}% · chance ${(r.probability * 100).toInt()}%",
-                    style = LabelSmall, color = OnSurfaceVariant)
-            }
-        }
+        val maxNeed = s.ranking.maxOfOrNull { it.need }?.coerceAtLeast(0.001) ?: 1.0
+        RankedBars(
+            s.ranking.map { r ->
+                RankedBar(
+                    label = r.subject.name,
+                    fraction = (r.need / maxNeed).toFloat(),
+                    value = if (r.probability >= 1.0) "studied today"
+                    else "goal left ${(r.goalLeft * 100).toInt()}% · chance ${(r.probability * 100).toInt()}%",
+                    color = subjectColor(r.subject.colorIndex).accent,
+                )
+            },
+            description = "Need per subject, longest bar first: " +
+                s.ranking.joinToString { "${it.subject.name} ${(it.need * 100).toInt()} out of 100" },
+        )
         HowItWorks(
             "A logistic-regression model, trained on 412 real Open University students who took several courses at once " +
                 "(their activity was measured in clicks, not minutes), estimates how likely you are to study each subject today. Milestone suggests the one with the most goal left that " +
@@ -172,7 +193,8 @@ fun DurationExplainSheet(
                     "long or short day doesn't skew it. Based on ${suggestion.basedOn.size} session${if (suggestion.basedOn.size == 1) "" else "s"}:"
                 else "You haven't logged this subject yet, so it's the middle value (median) of all your recent sessions:",
                 style = BodyMedium, color = OnSurface)
-            suggestion.basedOn.take(8).forEach { s: SessionEntity ->
+            DurationHistogram(suggestion.basedOn.map { it.durationMinutes }, suggestion.minutes)
+            suggestion.basedOn.take(5).forEach { s: SessionEntity ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.width(4.dp).height(28.dp).clip(RoundedCornerShape(2.dp)).background(Primary))
                     Column(Modifier.weight(1f).padding(start = 12.dp)) {
@@ -183,7 +205,7 @@ fun DurationExplainSheet(
                     Text(formatMinutes(s.durationMinutes), style = LabelLarge, color = OnSurface)
                 }
             }
-            if (suggestion.basedOn.size > 8) Text("+ ${suggestion.basedOn.size - 8} more", style = LabelSmall, color = OnSurfaceVariant)
+            if (suggestion.basedOn.size > 5) Text("+ ${suggestion.basedOn.size - 5} more", style = LabelSmall, color = OnSurfaceVariant)
         }
         HowItWorks("On simulated study logs we compared several approaches (k-nearest-neighbours using time of day, " +
             "weekday and recency) with this simple per-subject median. The median was the most accurate, so that's what Milestone uses. " +

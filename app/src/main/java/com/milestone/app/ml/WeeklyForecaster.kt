@@ -37,6 +37,10 @@ class WeeklyForecaster(private val config: ForecastConfig) {
         val personalised: Boolean,
         val weeksUsed: Int,
         val contributions: List<Contribution>,
+        /** Minutes for Monday..Sunday of this week; days after today are 0. Used to draw the forecast. */
+        val dailyMinutes: List<Int> = List(7) { 0 },
+        /** 0 = Monday … 6 = Sunday. */
+        val dayIndex: Int = 0,
     ) {
         val onTrack: Boolean get() = goalMinutes > 0 && predictedTotalMinutes >= goalMinutes
     }
@@ -66,11 +70,13 @@ class WeeklyForecaster(private val config: ForecastConfig) {
         val weekStart = h.today.startOfWeek().toEpochDay()
         val dayIndex = (h.todayEpoch - weekStart).toInt()
         val soFar = h.total(weekStart, h.todayEpoch + 1)
+        val daily = (0..6).map { d -> if (weekStart + d <= h.todayEpoch) h.minutes(weekStart + d) else 0 }
         if (dayIndex == 0) {
             // Monday: no finished day this week yet; use the recent rhythm (avg of the last 14 days × 7).
             val usual = avg14(h, weekStart) * 7
             return Forecast(soFar, max(soFar.toDouble(), usual).toInt(), goalMinutes, false, 0,
-                listOf(Contribution("Your usual rhythm", "average of your last 14 days × 7", usual)))
+                listOf(Contribution("Your usual rhythm", "average of your last 14 days × 7", usual)),
+                dailyMinutes = daily, dayIndex = 0)
         }
         val (weights, weeks) = personalWeights(h, weekStart)
         val f = features(h, weekStart, dayIndex - 1)               // as of the end of yesterday
@@ -88,6 +94,8 @@ class WeeklyForecaster(private val config: ForecastConfig) {
                 Contribution("Last week", "how much you did last week", parts[1]),
                 Contribution("This week's pace", "what you logged this week up to yesterday", parts[2]),
             ),
+            dailyMinutes = daily,
+            dayIndex = dayIndex,
         )
         AppLog.d(AppLog.ML, "Forecast day=$dayIndex (features as of yesterday) f=${f.map { "%.0f".format(it) }} " +
             "w=${weights.map { "%.3f".format(it) }} soFar=$soFar -> ${result.predictedTotalMinutes}min " +

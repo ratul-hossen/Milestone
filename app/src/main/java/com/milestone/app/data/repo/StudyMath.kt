@@ -61,4 +61,59 @@ object StudyMath {
     }
 
     fun weeklyGoal(subjects: List<SubjectEntity>) = subjects.sumOf { it.weeklyGoalMinutes }
+
+    // ------------------------------------------------------------------ report statistics
+    //
+    // Everything below answers "when and on what did the time go?" for the Progress report.
+    // All of it is pure arithmetic over the sessions in a half-open day range [from, to), so each
+    // function can be unit-tested without Room, Compose or a device.
+
+    /** The four parts of the day the report groups start times into. */
+    enum class TimeBlock(val label: String, val hours: IntRange) {
+        MORNING("Morning", 5..11),
+        AFTERNOON("Afternoon", 12..16),
+        EVENING("Evening", 17..21),
+        NIGHT("Night", 22..28);          // 22:00–04:59, wrapping past midnight
+
+        fun contains(hour: Int) = (if (hour < 5) hour + 24 else hour) in hours
+    }
+
+    fun inRange(sessions: List<SessionEntity>, from: Long, to: Long) =
+        sessions.filter { it.dateEpochDay in from until to }
+
+    /** Minutes per weekday, Monday first. */
+    fun minutesByWeekday(sessions: List<SessionEntity>, from: Long, to: Long): List<Int> {
+        val out = IntArray(7)
+        inRange(sessions, from, to).forEach {
+            val index = LocalDate.ofEpochDay(it.dateEpochDay).dayOfWeek.value - 1
+            out[index] += it.durationMinutes
+        }
+        return out.toList()
+    }
+
+    /** Minutes per part of the day, in [TimeBlock] order. */
+    fun minutesByTimeBlock(sessions: List<SessionEntity>, from: Long, to: Long): List<Int> {
+        val blocks = TimeBlock.entries
+        val out = IntArray(blocks.size)
+        inRange(sessions, from, to).forEach { s ->
+            val i = blocks.indexOfFirst { it.contains(s.startHour) }
+            if (i >= 0) out[i] += s.durationMinutes
+        }
+        return out.toList()
+    }
+
+    /** Days inside the range with at least one session. */
+    fun activeDays(sessions: List<SessionEntity>, from: Long, to: Long): Int =
+        inRange(sessions, from, to).map { it.dateEpochDay }.distinct().size
+
+    fun averageSessionMinutes(sessions: List<SessionEntity>): Int =
+        if (sessions.isEmpty()) 0 else sessions.sumOf { it.durationMinutes } / sessions.size
+
+    /** The day with the most minutes inside the range, or null when nothing was logged. */
+    fun bestDay(sessions: List<SessionEntity>, from: Long, to: Long): Pair<LocalDate, Int>? =
+        inRange(sessions, from, to)
+            .groupBy { it.dateEpochDay }
+            .mapValues { (_, list) -> list.sumOf { it.durationMinutes } }
+            .maxByOrNull { it.value }
+            ?.let { LocalDate.ofEpochDay(it.key) to it.value }
 }

@@ -1,0 +1,96 @@
+name: Release
+
+# Trigger: GitHub এ যখনই v* format এ tag push করবে (e.g. v1.0, v1.2.3)
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-and-release:
+    name: Build & Release APK
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Code checkout
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Java 17 setup (AGP 9.x requires JDK 17+)
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: gradle
+
+      # 3. Gradle wrapper permission
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      # 4. Tag থেকে version name বের করা (e.g. v1.2.3 → 1.2.3)
+      - name: Extract version from tag
+        id: version
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+      # 5. versionCode ও versionName আপডেট করা (tag থেকে auto)
+      - name: Set versionCode and versionName in build.gradle.kts
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          # versionCode: major*10000 + minor*100 + patch (e.g. 1.2.3 → 10203)
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
+          MAJOR=${MAJOR:-1}
+          MINOR=${MINOR:-0}
+          PATCH=${PATCH:-0}
+          VERSION_CODE=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))
+          sed -i "s/versionCode = [0-9]*/versionCode = $VERSION_CODE/" app/build.gradle.kts
+          sed -i "s/versionName = \"[^\"]*\"/versionName = \"$VERSION\"/" app/build.gradle.kts
+          echo "versionCode=$VERSION_CODE, versionName=$VERSION"
+
+      # 6. Keystore ফাইল তৈরি (GitHub Secrets থেকে base64 decode)
+      - name: Decode keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > keystore.jks
+
+      # 7. Release APK build
+      - name: Build Release APK
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/keystore.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew assembleRelease --no-daemon
+
+      # 8. APK rename করা (version সহ)
+      - name: Rename APK
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          mv app/build/outputs/apk/release/app-release.apk \
+             app/build/outputs/apk/release/Milestone-$VERSION.apk
+
+      # 9. GitHub Release তৈরি এবং APK upload
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: "Milestone ${{ steps.version.outputs.tag }}"
+          body: |
+            ## Milestone ${{ steps.version.outputs.tag }}
+
+            ### Installation
+            1. Download the APK below
+            2. Enable "Install from unknown sources" on your Android device
+            3. Install the APK
+
+            > Built automatically from tag `${{ steps.version.outputs.tag }}`
+          files: app/build/outputs/apk/release/Milestone-${{ steps.version.outputs.version }}.apk
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

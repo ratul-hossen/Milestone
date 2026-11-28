@@ -60,7 +60,21 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.milestone.app.R
+import com.milestone.app.data.repo.StudyMath
+import com.milestone.app.ml.SubjectRecommender
+import com.milestone.app.ml.WeeklyForecaster
+import com.milestone.app.ui.components.CategoryBars
 import com.milestone.app.ui.components.EmptyState
+import com.milestone.app.ui.components.ForecastChart
+import com.milestone.app.ui.components.ForecastExplainSheet
+import com.milestone.app.ui.components.MeterRow
+import com.milestone.app.ui.components.MilestoneCard
+import com.milestone.app.ui.components.RankedBar
+import com.milestone.app.ui.components.RankedBars
+import com.milestone.app.ui.components.SharePart
+import com.milestone.app.ui.components.ShareLegend
+import com.milestone.app.ui.components.StackedShareBar
+import com.milestone.app.ui.components.SuggestionExplainSheet
 import com.milestone.app.ui.components.SectionHeader
 import com.milestone.app.ui.components.SubjectAvatar
 import com.milestone.app.ui.components.TopBar
@@ -72,10 +86,12 @@ import com.milestone.app.ui.theme.LabelSmall
 import com.milestone.app.ui.theme.OnInverseMuted
 import com.milestone.app.ui.theme.OnSurface
 import com.milestone.app.ui.theme.OnSurfaceVariant
+import com.milestone.app.ui.theme.BodyMedium
 import com.milestone.app.ui.theme.OutlineText
 import com.milestone.app.ui.theme.OutlineVariant
 import com.milestone.app.ui.theme.Primary
 import com.milestone.app.ui.theme.TitleLarge
+import com.milestone.app.ui.theme.TitleMedium
 import com.milestone.app.ui.theme.subjectColor
 import com.milestone.app.util.dayMonthLabel
 import com.milestone.app.util.formatMinutes
@@ -87,6 +103,8 @@ import kotlin.math.roundToInt
 @Composable
 fun StatsScreen(onLogSession: () -> Unit, vm: StatsViewModel = viewModel(factory = StatsViewModel.Factory)) {
     val s by vm.state.collectAsStateWithLifecycle()
+    var explainForecast by remember { mutableStateOf<WeeklyForecaster.Forecast?>(null) }
+    var explainSuggestion by remember { mutableStateOf<SubjectRecommender.Suggestion?>(null) }
     Column(Modifier.fillMaxSize()) {
         TopBar("Progress")
         if (!s.loading && !s.hasData) {
@@ -100,7 +118,154 @@ fun StatsScreen(onLogSession: () -> Unit, vm: StatsViewModel = viewModel(factory
             RangeTabs(s.range, vm::setRange)
             Box(Modifier.fillMaxWidth().height(1.dp).background(OutlineVariant))
             Tiles(s)
+            Highlights(s)
+            SubjectSplitSection(s)
+            WhenYouStudy(s)
+            Predictions(s, onExplainForecast = { explainForecast = it }, onExplainSuggestion = { explainSuggestion = it })
             Watchlist(s)
+        }
+    }
+    explainForecast?.let { ForecastExplainSheet(it) { explainForecast = null } }
+    explainSuggestion?.let { SuggestionExplainSheet(it) { explainSuggestion = null } }
+}
+
+/** "What the numbers say" — the report in words, so the charts are never left to speak alone. */
+@Composable
+private fun Highlights(s: StatsState) {
+    if (s.highlights.isEmpty()) return
+    Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SectionHeader("What stands out")
+        MilestoneCard {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                s.highlights.forEach { line ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Box(Modifier.padding(top = 7.dp).size(6.dp).clip(CircleShape).background(Primary))
+                        Text(line, style = BodyMedium, color = OnSurface)
+                    }
+                }
+                MeterRow(
+                    "Days studied in this period",
+                    "${s.activeDays} / ${s.rangeDays}",
+                    s.activeDays.toFloat() / s.rangeDays.coerceAtLeast(1),
+                )
+            }
+        }
+    }
+}
+
+/** Where the time actually went: one 100% bar plus a legend, instead of a pie nobody can read. */
+@Composable
+private fun SubjectSplitSection(s: StatsState) {
+    if (s.split.isEmpty()) return
+    val parts = s.split.map { SharePart(it.subject.name, it.minutes, subjectColor(it.subject.colorIndex).accent) }
+    Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SectionHeader("Time per subject") {
+            Text(formatMinutes(s.total), style = LabelMedium, color = OnSurfaceVariant)
+        }
+        StackedShareBar(parts)
+        ShareLegend(parts)
+    }
+}
+
+/** The study-habit section: which weekday and which part of the day the student actually uses. */
+@Composable
+private fun WhenYouStudy(s: StatsState) {
+    if (s.byWeekday.sum() == 0) return
+    Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        SectionHeader("When you study")
+        MilestoneCard {
+            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("BY WEEKDAY", style = LabelMedium, color = OutlineText)
+                    CategoryBars(
+                        values = s.byWeekday,
+                        labels = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"),
+                        description = "Study minutes by weekday: " + listOf("Monday", "Tuesday", "Wednesday",
+                            "Thursday", "Friday", "Saturday", "Sunday").mapIndexed { i, d ->
+                            "$d ${formatMinutes(s.byWeekday[i])}" }.joinToString(),
+                    )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("BY TIME OF DAY", style = LabelMedium, color = OutlineText)
+                    CategoryBars(
+                        values = s.byTimeBlock,
+                        labels = StudyMath.TimeBlock.entries.map { it.label },
+                        description = "Study minutes by part of the day: " +
+                            StudyMath.TimeBlock.entries.mapIndexed { i, b ->
+                                "${b.label} ${formatMinutes(s.byTimeBlock[i])}" }.joinToString(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * The machine-learning section. Both models already ran for the Home screen; here their output is
+ * drawn instead of written, so the student can see the predicted week and the ranking behind
+ * "needs attention" without opening a sheet.
+ */
+@Composable
+private fun Predictions(
+    s: StatsState,
+    onExplainForecast: (WeeklyForecaster.Forecast) -> Unit,
+    onExplainSuggestion: (SubjectRecommender.Suggestion) -> Unit,
+) {
+    val f = s.forecast
+    val suggestion = s.suggestion
+    if (f == null && suggestion == null) return
+    Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        SectionHeader("Milestone's predictions") {
+            Text("on-device", style = LabelSmall, color = OnSurfaceVariant)
+        }
+        if (f != null) {
+            MilestoneCard(onClick = { onExplainForecast(f) }) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("This week's forecast", style = TitleMedium, color = OnSurface)
+                            Text(
+                                "${formatMinutes(f.soFarMinutes)} so far · about ${formatMinutes(f.predictedTotalMinutes)} by Sunday",
+                                style = BodyMedium, color = OnSurfaceVariant,
+                            )
+                        }
+                        Text("Why?", style = LabelLarge, color = Primary)
+                    }
+                    ForecastChart(f.dailyMinutes, f.dayIndex, f.predictedTotalMinutes, s.weeklyGoal)
+                    Text(
+                        if (f.onTrack) "The dashed line ends above your ${formatMinutes(s.weeklyGoal)} goal, so you are on track."
+                        else "The dashed line ends ${formatMinutes(s.weeklyGoal - f.predictedTotalMinutes)} under your goal.",
+                        style = LabelSmall, color = OnSurfaceVariant,
+                    )
+                }
+            }
+        }
+        if (suggestion != null && suggestion.ranking.isNotEmpty()) {
+            MilestoneCard(onClick = { onExplainSuggestion(suggestion) }) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Most likely to be skipped today", style = TitleMedium, color = OnSurface)
+                            Text("goal left × (1 − chance you get to it)", style = BodyMedium, color = OnSurfaceVariant)
+                        }
+                        Text("Why?", style = LabelLarge, color = Primary)
+                    }
+                    val max = suggestion.ranking.maxOf { it.need }.coerceAtLeast(0.001)
+                    RankedBars(
+                        suggestion.ranking.map { r ->
+                            RankedBar(
+                                label = r.subject.name,
+                                fraction = (r.need / max).toFloat(),
+                                value = if (r.probability >= 1.0) "studied today"
+                                else "${(r.goalLeft * 100).toInt()}% left · ${(r.probability * 100).toInt()}% chance",
+                                color = subjectColor(r.subject.colorIndex).accent,
+                            )
+                        },
+                        description = "Need per subject, highest first: " +
+                            suggestion.ranking.joinToString { "${it.subject.name} ${(it.need * 100).toInt()}" },
+                    )
+                }
+            }
         }
     }
 }

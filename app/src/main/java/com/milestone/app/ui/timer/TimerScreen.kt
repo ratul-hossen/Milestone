@@ -15,12 +15,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -28,8 +30,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import com.milestone.app.ui.theme.TitleLarge
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,6 +53,11 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -54,6 +70,7 @@ import com.milestone.app.R
 import com.milestone.app.data.db.ActiveTimerEntity
 import com.milestone.app.data.db.SubjectEntity
 import com.milestone.app.ml.StudyHistory
+import com.milestone.app.timer.TimerSettings
 import com.milestone.app.ui.UiMessage
 import com.milestone.app.ui.appViewModel
 import com.milestone.app.ui.components.EmptyState
@@ -62,6 +79,7 @@ import com.milestone.app.ui.components.OutlineButton
 import com.milestone.app.ui.components.PlainButton
 import com.milestone.app.ui.components.PrimaryButton
 import com.milestone.app.ui.components.SectionLabel
+import com.milestone.app.ui.components.MilestoneCard
 import com.milestone.app.ui.components.TopBar
 import com.milestone.app.ui.theme.BodyMedium
 import com.milestone.app.ui.theme.Error
@@ -71,6 +89,12 @@ import com.milestone.app.ui.theme.OnSurface
 import com.milestone.app.ui.theme.OnSurfaceVariant
 import com.milestone.app.ui.theme.Primary
 import com.milestone.app.ui.theme.SurfaceContainerHigh
+import com.milestone.app.ui.theme.SurfaceContainerLow
+import com.milestone.app.ui.theme.OutlineText
+import com.milestone.app.ui.theme.OutlineVariant
+import com.milestone.app.ui.theme.OnPrimary
+import com.milestone.app.ui.theme.TitleMedium
+import com.milestone.app.ui.theme.LabelSmall
 import com.milestone.app.ui.theme.subjectColor
 import com.milestone.app.util.formatMinutes
 import kotlinx.coroutines.delay
@@ -91,15 +115,26 @@ data class TimerUiState(
     /** null = stopwatch, otherwise Pomodoro length in minutes. */
     val pomodoroMinutes: Int? = 25,
     val timer: ActiveTimerEntity? = null,
+    val settings: TimerSettings = TimerSettings(),
     val loading: Boolean = true,
 )
 
 class TimerViewModel(private val app: MilestoneApp, initialSubject: Long?) : ViewModel() {
     private val selection = MutableStateFlow(initialSubject)
-    private val mode = MutableStateFlow<Int?>(25)
+    // The screen opens on the length used last time, so a custom habit (e.g. 90 min) is set only once.
+    private val mode = MutableStateFlow(app.timerPrefs.current.lastMinutes)
 
-    val state = combine(app.repository.subjects, app.timer.state, selection, mode) { subjects, timer, sel, mode ->
-        TimerUiState(subjects, timer?.subjectId ?: sel ?: subjects.firstOrNull()?.id, timer?.targetMinutes ?: mode, timer, false)
+    val state = combine(
+        app.repository.subjects, app.timer.state, selection, mode, app.timerPrefs.settings,
+    ) { subjects, timer, sel, mode, settings ->
+        TimerUiState(
+            subjects = subjects,
+            selectedSubjectId = timer?.subjectId ?: sel ?: subjects.firstOrNull()?.id,
+            pomodoroMinutes = if (timer != null) timer.targetMinutes else mode,
+            timer = timer,
+            settings = settings,
+            loading = false,
+        )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), TimerUiState())
 
     init {
@@ -121,6 +156,23 @@ class TimerViewModel(private val app: MilestoneApp, initialSubject: Long?) : Vie
     }
 
     fun selectMode(minutes: Int?) { if (state.value.timer == null) mode.value = minutes }
+
+    // ---------------------------------------------------------------- customisation
+    /** Picks a length that is not one of the chips yet and offers to keep it. */
+    fun setCustomLength(minutes: Int) = selectMode(
+        minutes.coerceIn(TimerSettings.MIN_MINUTES, TimerSettings.MAX_MINUTES))
+
+    fun savePreset(minutes: Int) {
+        app.timerPrefs.addPreset(minutes)
+        app.messages.show(UiMessage("Saved ${minutes}m as a preset"))
+    }
+
+    fun removePreset(minutes: Int) {
+        app.timerPrefs.removePreset(minutes)
+        if (mode.value == minutes) mode.value = app.timerPrefs.current.presets.firstOrNull()
+    }
+
+    fun updateSettings(transform: (TimerSettings) -> TimerSettings) = app.timerPrefs.update(transform)
 
     fun start() = viewModelScope.launch {
         val s = state.value
@@ -210,6 +262,15 @@ fun TimerScreen(
         if (Build.VERSION.SDK_INT >= 33 && !notificationsOn) permission.launch(Manifest.permission.POST_NOTIFICATIONS) else vm.start()
     }
     var confirmDiscard by remember { mutableStateOf(false) }
+    var customising by remember { mutableStateOf(false) }
+
+    // Keep the screen awake while a session is actually running (and only then), if the student wants it.
+    val view = LocalView.current
+    val keepAwake = state.settings.keepScreenOn && t?.isRunning == true
+    DisposableEffect(keepAwake) {
+        view.keepScreenOn = keepAwake
+        onDispose { view.keepScreenOn = false }
+    }
     val chipRow = rememberLazyListState()
     LaunchedEffect(state.selectedSubjectId, state.subjects.size) {
         // Make sure the preselected subject (e.g. from "Needs attention") is visible, not off-screen.
@@ -218,7 +279,11 @@ fun TimerScreen(
     }
 
     Column(Modifier.fillMaxSize()) {
-        TopBar("Focus timer", onBack = onBack)
+        TopBar("Focus timer", onBack = onBack, actions = {
+            IconButton(onClick = { customising = true }) {
+                Icon(painterResource(R.drawable.ic_filter), contentDescription = "Timer settings", tint = OnSurface)
+            }
+        })
         if (!state.loading && state.subjects.isEmpty()) {
             EmptyState(R.drawable.ic_book, "No subjects yet", "Add a subject first, then time your study sessions.",
                 "Add subject", onAddSubject)
@@ -236,11 +301,19 @@ fun TimerScreen(
                 }
             }
             SectionLabel("MODE")
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(25, 50).forEach { m ->
-                    FilterChip("Pomodoro ${m}m", state.pomodoroMinutes == m, { vm.selectMode(m) })
+            val presets = state.settings.presets
+            val custom = state.pomodoroMinutes?.takeIf { it !in presets }
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(presets, key = { it }) { m ->
+                    FilterChip("${m}m focus", state.pomodoroMinutes == m, { vm.selectMode(m) })
                 }
-                FilterChip("Stopwatch", state.pomodoroMinutes == null, { vm.selectMode(null) })
+                if (custom != null) item(key = "custom") { FilterChip("${custom}m focus", true, { }) }
+                item(key = "stopwatch") {
+                    FilterChip("Stopwatch", state.pomodoroMinutes == null, { vm.selectMode(null) })
+                }
+                item(key = "customise") {
+                    FilterChip("Customise", false, { customising = true })
+                }
             }
             if (t != null) Text("Mode is locked while the timer runs.", style = BodyMedium, color = OnSurfaceVariant)
             if (!notificationsOn && (state.pomodoroMinutes != null)) {
@@ -268,6 +341,20 @@ fun TimerScreen(
                 }
             }
         }
+    }
+
+    if (customising) {
+        TimerSettingsSheet(
+            settings = state.settings,
+            selected = state.pomodoroMinutes,
+            locked = t != null,
+            onPick = { vm.selectMode(it) },
+            onCustom = { vm.setCustomLength(it) },
+            onSavePreset = { vm.savePreset(it) },
+            onRemovePreset = { vm.removePreset(it) },
+            onChange = { vm.updateSettings(it) },
+            onDismiss = { customising = false },
+        )
     }
 
     if (confirmDiscard) {
@@ -330,5 +417,156 @@ private fun TimerDial(state: TimerUiState, t: ActiveTimerEntity?) {
                 style = LabelLarge, color = if (finished) Primary else OnSurfaceVariant,
             )
         }
+    }
+}
+
+// ---------------------------------------------------------------------------- customisation sheet
+
+/**
+ * "Customise" sheet: the focus length (any value from 5 to 180 minutes, saveable as a chip),
+ * the break suggested afterwards, and three switches. Everything is written straight to
+ * [TimerSettings] through [TimerPrefs], so the choice is still there next time.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TimerSettingsSheet(
+    settings: TimerSettings,
+    selected: Int?,
+    locked: Boolean,
+    onPick: (Int?) -> Unit,
+    onCustom: (Int) -> Unit,
+    onSavePreset: (Int) -> Unit,
+    onRemovePreset: (Int) -> Unit,
+    onChange: ((TimerSettings) -> TimerSettings) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    // While a timer runs the length can't change, so the stepper edits a draft the student can keep as a preset.
+    var minutes by remember { mutableStateOf(selected ?: settings.lastMinutes ?: 25) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = SurfaceContainerLow,
+    ) {
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp).padding(bottom = 24.dp).navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Text("Customise your timer", style = TitleLarge, color = OnSurface)
+
+            SectionLabel("FOCUS LENGTH")
+            MilestoneCard {
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        StepperButton("−", "5 minutes less", minutes > TimerSettings.MIN_MINUTES) {
+                            minutes = (minutes - 5).coerceAtLeast(TimerSettings.MIN_MINUTES)
+                            if (!locked) onCustom(minutes)
+                        }
+                        Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text("${minutes}m", style = TitleLarge, color = OnSurface)
+                            Text("per focus session", style = LabelSmall, color = OnSurfaceVariant)
+                        }
+                        StepperButton("+", "5 minutes more", minutes < TimerSettings.MAX_MINUTES) {
+                            minutes = (minutes + 5).coerceAtMost(TimerSettings.MAX_MINUTES)
+                            if (!locked) onCustom(minutes)
+                        }
+                    }
+                    if (locked) {
+                        Text("The running timer keeps its own length; this one is used next time.",
+                            style = BodyMedium, color = OnSurfaceVariant)
+                    }
+                    PrimaryButton(
+                        if (minutes in settings.presets) "Already a preset" else "Save ${minutes}m as a preset",
+                        { onSavePreset(minutes) },
+                        Modifier.fillMaxWidth(),
+                        enabled = minutes !in settings.presets && settings.presets.size < TimerSettings.MAX_PRESETS,
+                    )
+                    if (settings.presets.size >= TimerSettings.MAX_PRESETS && minutes !in settings.presets) {
+                        Text("You already have ${TimerSettings.MAX_PRESETS} presets. Remove one below to add another.",
+                            style = LabelSmall, color = OnSurfaceVariant)
+                    }
+                }
+            }
+
+            SectionLabel("YOUR PRESETS")
+            MilestoneCard {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    settings.presets.forEachIndexed { i, m ->
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            FilterChip("${m}m", selected == m, { minutes = m; if (!locked) onPick(m) })
+                            Text(if (selected == m) "in use" else "tap to use", style = LabelSmall,
+                                color = OnSurfaceVariant, modifier = Modifier.weight(1f))
+                            // The last preset can't be removed: the student would be left with no Pomodoro at all.
+                            if (settings.presets.size > 1) {
+                                PlainButton("Remove", { onRemovePreset(m) }, color = Error)
+                            }
+                        }
+                        if (i < settings.presets.lastIndex) HorizontalDivider(color = OutlineVariant)
+                    }
+                }
+            }
+
+            HorizontalDivider(color = OutlineVariant)
+            SectionLabel("AFTER A SESSION")
+            MilestoneCard {
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Break reminder", style = TitleMedium, color = OnSurface)
+                            Text(if (settings.breakMinutes == 0) "Off" else "Suggests a ${settings.breakMinutes}-minute break",
+                                style = BodyMedium, color = OnSurfaceVariant)
+                        }
+                        StepperButton("−", "shorter break", settings.breakMinutes > 0) {
+                            onChange { it.copy(breakMinutes = (it.breakMinutes - 5).coerceAtLeast(0)) }
+                        }
+                        StepperButton("+", "longer break", settings.breakMinutes < 30) {
+                            onChange { it.copy(breakMinutes = (it.breakMinutes + 5).coerceAtMost(30)) }
+                        }
+                    }
+                    HorizontalDivider(color = OutlineVariant)
+                    SettingSwitch("Save automatically", "A finished Pomodoro is logged without asking.",
+                        settings.autoSave) { on -> onChange { it.copy(autoSave = on) } }
+                    SettingSwitch("Vibrate when it ends", "A short buzz at zero, even if the screen is off.",
+                        settings.vibrate) { on -> onChange { it.copy(vibrate = on) } }
+                    SettingSwitch("Keep the screen on", "While the timer is open and running.",
+                        settings.keepScreenOn) { on -> onChange { it.copy(keepScreenOn = on) } }
+                }
+            }
+            PlainButton("Done", onDismiss, Modifier.fillMaxWidth())
+        }
+    }
+}
+
+@Composable
+private fun StepperButton(symbol: String, description: String, enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier.size(48.dp).clip(RoundedCornerShape(14.dp))
+            .background(if (enabled) SurfaceContainerHigh else SurfaceContainerLow)
+            .clickable(enabled = enabled, onClickLabel = description, onClick = onClick)
+            .semantics { contentDescription = description },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(symbol, style = TitleLarge, color = if (enabled) OnSurface else OutlineText)
+    }
+}
+
+@Composable
+private fun SettingSwitch(title: String, detail: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = LabelLarge, color = OnSurface)
+            Text(detail, style = LabelSmall, color = OnSurfaceVariant)
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = OnPrimary,
+                checkedTrackColor = Primary,
+                uncheckedThumbColor = Color.White,
+                uncheckedTrackColor = SurfaceContainerHigh,
+            ),
+        )
     }
 }

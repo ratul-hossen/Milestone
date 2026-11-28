@@ -15,7 +15,18 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
+import com.milestone.app.ml.SubjectRecommender
+import com.milestone.app.ml.WeeklyForecaster
+import com.milestone.app.util.formatMinutes
+import com.milestone.app.util.shortLabel
+import java.time.DayOfWeek
 import java.time.LocalDate
+import java.time.format.TextStyle
+import java.util.Locale
+
+/** Days of the range the student could actually have logged in (used for the "x of y days" line). */
+private fun activeDaysWindow(firstLoggedDay: Long, end: Long): Int =
+    (end - firstLoggedDay).toInt().coerceAtLeast(1)
 
 enum class StatsRange(val label: String, val days: Int?) {
     W1("1W", 7), M1("1M", 28), M3("3M", 91), M6("6M", 182), Y1("1Y", 365), ALL("ALL", null)
@@ -33,6 +44,9 @@ data class SubjectTrend(
     /** % change vs last week; null when last week was 0 (no meaningful %). */
     val changePct: Double?,
 )
+
+/** One subject's share of the studied time inside the selected range. */
+data class SubjectSplit(val subject: SubjectEntity, val minutes: Int, val sessions: Int)
 
 data class StatsState(
     val loading: Boolean = true,
@@ -52,9 +66,25 @@ data class StatsState(
     val goalWeeks: Int = 0,
     val trends: List<SubjectTrend> = emptyList(),
     val hasData: Boolean = false,
+    // ---- report sections
+    /** Time per subject inside the range, biggest first. */
+    val split: List<SubjectSplit> = emptyList(),
+    /** Minutes per weekday (Mon..Sun) inside the range. */
+    val byWeekday: List<Int> = emptyList(),
+    /** Minutes per part of the day inside the range. */
+    val byTimeBlock: List<Int> = emptyList(),
+    val activeDays: Int = 0,
+    val averageSession: Int = 0,
+    val bestDay: Pair<LocalDate, Int>? = null,
+    /** Plain-English highlights generated from the numbers above. */
+    val highlights: List<String> = emptyList(),
+    // ---- machine-learning output, shown as charts on the same screen
+    val forecast: WeeklyForecaster.Forecast? = null,
+    val suggestion: SubjectRecommender.Suggestion? = null,
+    val weeklyGoal: Int = 0,
 )
 
-class StatsViewModel(app: MilestoneApp) : ViewModel() {
+class StatsViewModel(private val app: MilestoneApp) : ViewModel() {
     private val range = MutableStateFlow(StatsRange.M1)
 
     val state = combine(app.repository.subjects, app.repository.sessions, range, todayFlow()) { subjects, sessions, r, today ->
@@ -103,6 +133,37 @@ class StatsViewModel(app: MilestoneApp) : ViewModel() {
             )
         }.sortedByDescending { it.weekMinutes }
 
+        // ---- report sections -------------------------------------------------------------
+        val split = subjects.map { s ->
+            val own = inRange.filter { it.subjectId == s.id }
+            SubjectSplit(s, own.sumOf { it.durationMinutes }, own.size)
+        }.filter { it.minutes > 0 }.sortedByDescending { it.minutes }
+        val byWeekday = StudyMath.minutesByWeekday(sessions, start, end)
+        val byTimeBlock = StudyMath.minutesByTimeBlock(sessions, start, end)
+        val daysStudied = StudyMath.activeDays(sessions, start, end)
+        val averageSession = StudyMath.averageSessionMinutes(inRange)
+        val bestDay = StudyMath.bestDay(sessions, start, end)
+
+        val highlights = buildList {
+            bestDay?.let { (day, minutes) ->
+                add("Your best day was ${day.shortLabel()} with ${formatMinutes(minutes)}.")
+            }
+            byWeekday.indices.maxByOrNull { byWeekday[it] }?.takeIf { byWeekday[it] > 0 }?.let { i ->
+                add("${DayOfWeek.of(i + 1).getDisplayName(TextStyle.FULL, Locale.ENGLISH)} is your strongest weekday.")
+            }
+            StudyMath.TimeBlock.entries.indices.maxByOrNull { byTimeBlock[it] }?.takeIf { byTimeBlock[it] > 0 }?.let { i ->
+                val share = byTimeBlock[i] * 100 / byTimeBlock.sum().coerceAtLeast(1)
+                add("${share}% of your study time is in the ${StudyMath.TimeBlock.entries[i].label.lowercase()}.")
+            }
+            split.firstOrNull()?.let {
+                add("${it.subject.name} took the most time: ${formatMinutes(it.minutes)} over ${it.sessions} session${if (it.sessions == 1) "" else "s"}.")
+            }
+            if (daysStudied > 0) {
+                add("You studied on $daysStudied of the last ${minOf(days, activeDaysWindow(first, end))} days, ${formatMinutes(averageSession)} per session on average.")
+            }
+        }
+
+        // ---- the two models, so the Progress screen can show what they predict -------------
         StatsState(
             loading = false, range = r, rangeDays = days, total = total,
             previousTotal = if (hasPrevious) prevTotal else null,
@@ -113,6 +174,12 @@ class StatsViewModel(app: MilestoneApp) : ViewModel() {
             previousDailyAverage = if (hasPrevious) prevTotal / (start - maxOf(prevStart, first)).toInt().coerceAtLeast(1) else null,
             goalWeeksHit = weeksHit, goalWeeks = if (goal == 0) 0 else weeks.size,
             trends = trends, hasData = sessions.isNotEmpty(),
+            split = split, byWeekday = byWeekday, byTimeBlock = byTimeBlock,
+            activeDays = daysStudied, averageSession = averageSession, bestDay = bestDay,
+            highlights = highlights,
+            forecast = if (goal > 0) app.insights.forecaster.forecast(h, goal) else null,
+            suggestion = app.insights.recommender.suggest(h),
+            weeklyGoal = goal,
         )
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), StatsState())
 
