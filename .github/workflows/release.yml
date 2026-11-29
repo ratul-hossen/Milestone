@@ -10,6 +10,8 @@ jobs:
   build-and-release:
     name: Build & Release APK
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       # 1. Code checkout
@@ -42,29 +44,60 @@ jobs:
         run: |
           VERSION="${{ steps.version.outputs.version }}"
           # versionCode: major*10000 + minor*100 + patch (e.g. 1.2.3 → 10203)
-          IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
-          MAJOR=${MAJOR:-1}
-          MINOR=${MINOR:-0}
-          PATCH=${PATCH:-0}
-          VERSION_CODE=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))
+          CLEAN_VER="${VERSION%%-*}"
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$CLEAN_VER"
+          MAJOR=$(echo "${MAJOR:-1}" | tr -cd '0-9'); MAJOR=${MAJOR:-1}
+          MINOR=$(echo "${MINOR:-0}" | tr -cd '0-9'); MINOR=${MINOR:-0}
+          PATCH=$(echo "${PATCH:-0}" | tr -cd '0-9'); PATCH=${PATCH:-0}
+          VERSION_CODE=$(( 10#$MAJOR * 10000 + 10#$MINOR * 100 + 10#$PATCH ))
           sed -i "s/versionCode = [0-9]*/versionCode = $VERSION_CODE/" app/build.gradle.kts
           sed -i "s/versionName = \"[^\"]*\"/versionName = \"$VERSION\"/" app/build.gradle.kts
           echo "versionCode=$VERSION_CODE, versionName=$VERSION"
 
-      # 6. Keystore ফাইল তৈরি (GitHub Secrets থেকে base64 decode)
-      - name: Decode keystore
+      # 6. Keystore প্রস্তুত করা (GitHub Secrets থাকলে সেটি ব্যবহার করবে, না থাকলে fallback keystore তৈরি করবে)
+      - name: Prepare keystore
+        id: keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          echo "$KEYSTORE_BASE64" | base64 --decode > keystore.jks
+          USE_FALLBACK=false
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > keystore.jks || USE_FALLBACK=true
+            if [ "$USE_FALLBACK" = "false" ]; then
+              if ! keytool -list -keystore keystore.jks -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null 2>&1; then
+                echo "::warning::Provided KEYSTORE_BASE64 or signing secrets are invalid. Falling back to an auto-generated signing key."
+                USE_FALLBACK=true
+              fi
+            fi
+          else
+            echo "::warning::Signing secrets (KEYSTORE_BASE64 / KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD) are not set. Falling back to an auto-generated signing key."
+            USE_FALLBACK=true
+          fi
+
+          if [ "$USE_FALLBACK" = "true" ]; then
+            rm -f keystore.jks
+            keytool -genkeypair -v -keystore keystore.jks -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias milestone -storepass milestone123 -keypass milestone123 \
+              -dname "CN=Milestone, OU=Release, O=Milestone, C=BD"
+            echo "password=milestone123" >> $GITHUB_OUTPUT
+            echo "alias=milestone" >> $GITHUB_OUTPUT
+            echo "key_password=milestone123" >> $GITHUB_OUTPUT
+          else
+            echo "password=$KEYSTORE_PASSWORD" >> $GITHUB_OUTPUT
+            echo "alias=$KEY_ALIAS" >> $GITHUB_OUTPUT
+            echo "key_password=$KEY_PASSWORD" >> $GITHUB_OUTPUT
+          fi
 
       # 7. Release APK build
       - name: Build Release APK
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/keystore.jks
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEYSTORE_PASSWORD: ${{ steps.keystore.outputs.password }}
+          KEY_ALIAS: ${{ steps.keystore.outputs.alias }}
+          KEY_PASSWORD: ${{ steps.keystore.outputs.key_password }}
         run: ./gradlew assembleRelease --no-daemon
 
       # 8. APK rename করা (version সহ)
